@@ -1,10 +1,11 @@
 # wechat-mac-reader
 
-Read WeChat chat history on macOS via local database decryption. No cloud API, no protocol simulation, zero detection risk.
+Read and interact with WeChat on macOS. Database decryption for bulk history + Accessibility API for sending messages. No cloud API, no protocol simulation, zero detection risk.
 
-Bridges two excellent open-source tools into a single setup:
+Bridges three excellent open-source tools into a single setup:
 - **[wechat-db-decrypt-macos](https://github.com/Thearas/wechat-db-decrypt-macos)** — extracts encryption keys via lldb memory scan (works with WeChat 4.1.x)
 - **[chatlog-bot](https://github.com/TE0dollary/chatlog-bot)** — HTTP API server with auto-decrypt, real-time file monitoring (fsnotify), webhook, and MCP support
+- **[WeChat-MCP](https://github.com/BiboyQG/WeChat-MCP)** — send messages, read visible chat, add contacts, post Moments via macOS Accessibility API
 
 Background: [WeChat Automation Cross-Platform Feasibility Survey](https://yage.ai/share/wechat-uia-platform-feasibility-survey-20260327.html) (Chinese)
 
@@ -24,32 +25,33 @@ This repo glues them together: extract keys with the first, serve data with the 
 ```
 WeChat 4.x (native macOS app)
   │
-  ├── Encrypted SQLite DBs (SQLCipher 4, per-DB keys)
-  │     ~/Library/Containers/com.tencent.xinWeChat/...
+  ├─── Encrypted SQLite DBs ──────────────────────────┐
+  │      (SQLCipher 4, per-DB keys)                    │
+  │                                                    │
+  │    lldb memory scan (wechat-db-decrypt-macos)      │
+  │      → Extracts 24 per-DB encryption keys          │
+  │      → wechat_keys.json                            │
+  │                   │                                │
+  │    generate-config.py                              │
+  │      → derived_key_map for chatlog-bot             │
+  │                   │                                │
+  │                   ▼                                │
+  │    chatlog-bot server (:5030)       READ PATH      │
+  │      → Auto-decrypt via fsnotify   ◄───────────────┘
+  │      → HTTP API + webhook + MCP
   │
-  ▼
-lldb memory scan (wechat-db-decrypt-macos)
-  → Extracts 24 per-DB encryption keys
-  → Saves to wechat_keys.json
-  │
-  ▼
-generate-config.py
-  → Converts keys to chatlog-bot's derived_key_map format
-  → Writes data/config.yaml
-  │
-  ▼
-chatlog-bot server
-  → Decrypts DBs on-the-fly using derived keys
-  → Watches for file changes (fsnotify) → auto re-decrypts
-  → Serves HTTP API at :5030
-  → Optional: webhook push, MCP endpoint
-  │
-  ▼
+  ├─── macOS Accessibility API ────────────────────────┐
+  │                                                    │
+  │    WeChat-MCP (stdio MCP server)    WRITE PATH     │
+  │      → Navigate chats via AX tree                  │
+  │      → Send messages (type + Enter)                │
+  │      → Read visible messages (screenshot heuristic)│
+  │      → Add contacts, post Moments                  │
+  │                                                    │
+  ▼                                                    ▼
 Your app / Claude Code / curl
-  → GET /api/v1/session      (recent conversations)
-  → GET /api/v1/chatlog      (chat history)
-  → GET /api/v1/contact      (contacts)
-  → GET /api/v1/chatroom     (group chats)
+  READ:  GET /api/v1/{session,chatlog,contact,chatroom}
+  WRITE: MCP tools (fetch_messages, reply_to_messages, etc.)
 ```
 
 ## Quick Start
@@ -152,6 +154,42 @@ Copy `skill/SKILL.md` to `~/.claude/skills/wechat-reader/SKILL.md`. Then just as
 
 chatlog-bot exposes an MCP endpoint at `http://127.0.0.1:5030/mcp`.
 
+### Sending Messages (WeChat-MCP)
+
+The read path (chatlog-bot) is read-only. To **send messages**, use [WeChat-MCP](https://github.com/BiboyQG/WeChat-MCP) which controls WeChat via macOS Accessibility API.
+
+```bash
+# Install
+pip install wechat-mcp-server
+# Or from source:
+git clone https://github.com/BiboyQG/WeChat-MCP.git
+cd WeChat-MCP && uv sync
+
+# Register with Claude Code
+claude mcp add --scope user --transport stdio wechat-mcp -- uv --directory /path/to/WeChat-MCP run wechat-mcp
+```
+
+**Required:** Grant Accessibility permission to your terminal app in System Settings → Privacy & Security → Accessibility.
+
+Available MCP tools after restart:
+
+| Tool | What it does |
+|------|-------------|
+| `fetch_messages_by_chat` | Read visible messages (with sender detection via screenshot) |
+| `reply_to_messages_by_chat` | Send a message to any chat |
+| `add_contact_by_wechat_id` | Add contact by WeChat ID |
+| `publish_moment_without_media` | Post text to Moments |
+
+**Combined capability matrix:**
+
+| Need | Tool | Method | Speed |
+|------|------|--------|-------|
+| Bulk history (all chats) | chatlog-bot | DB decryption | Fast |
+| Current visible messages | WeChat-MCP | Accessibility + screenshot | Slow |
+| Send messages | WeChat-MCP | Accessibility API | Real-time |
+| Search across chats | chatlog-bot | SQL query | Fast |
+| Post Moments | WeChat-MCP | Accessibility API | Real-time |
+
 ### Background Service (launchd)
 
 ```bash
@@ -245,7 +283,7 @@ See the [full feasibility survey](https://yage.ai/share/wechat-uia-platform-feas
 
 ## Limitations
 
-- **Read-only** — cannot send messages (use [WeChat-MCP](https://github.com/nickolasburr/WeChat-MCP) for sending via Accessibility API)
+- **chatlog-bot is read-only** — pair with [WeChat-MCP](https://github.com/BiboyQG/WeChat-MCP) for sending (see above)
 - **macOS arm64 only** — Intel Macs untested
 - **Keys expire on WeChat restart** — run `./scripts/rekey.sh` to refresh
 - **Binary messages** (images, stickers, voice) appear as garbled data in text queries
@@ -255,6 +293,7 @@ See the [full feasibility survey](https://yage.ai/share/wechat-uia-platform-feas
 
 - [wechat-db-decrypt-macos](https://github.com/Thearas/wechat-db-decrypt-macos) by Thearas — key extraction via lldb
 - [chatlog-bot](https://github.com/TE0dollary/chatlog-bot) by TE0dollary — HTTP API server (based on [sjzar/chatlog](https://github.com/sjzar/chatlog))
+- [WeChat-MCP](https://github.com/BiboyQG/WeChat-MCP) by BiboyQG — Accessibility API automation for sending messages
 - [WeChat UIA Platform Feasibility Survey](https://yage.ai/share/wechat-uia-platform-feasibility-survey-20260327.html) by grapeot — the research that informed this approach
 
 ## License
